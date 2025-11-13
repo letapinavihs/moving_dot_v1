@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Whack-a-Mole – Dynamic Difficulty (Browser Version)</title>
+  <style>
+    body {
+      margin: 0;
+      background: #f0f0f0;
+      font-family: Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    #container {
+      margin-top: 10px;
+      background: #ffffff;
+      box-shadow: 0 0 10px rgba(0,0,0,0.2);
+      padding: 10px;
+    }
+    canvas {
+      display: block;
+      background: #ffffff;
+      border: 1px solid #000;
+    }
+    #dataPanel {
+      margin-top: 10px;
+      width: 1000px;
+      max-width: 100%;
+    }
+    textarea {
+      width: 100%;
+      height: 150px;
+      white-space: pre;
+      font-family: monospace;
+      font-size: 12px;
+    }
+    .data-block {
+      margin-bottom: 10px;
+    }
+    .button {
+      display: inline-block;
+      padding: 8px 16px;
+      background: #add8e6;
+      border: 2px solid #000;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: bold;
+      text-align: center;
+      margin-top: 10px;
+    }
+    .button:hover {
+      filter: brightness(0.95);
+    }
+  </style>
+</head>
+<body>
+<div id="container">
+  <canvas id="gameCanvas" width="1000" height="600"></canvas>
+</div>
+
+<div id="dataPanel" style="display:none;">
+  <h3>Experiment Data (copy into .csv files)</h3>
+
+  <div class="data-block">
+    <strong>Summary CSV</strong>
+    <textarea id="summaryCsv"></textarea>
+  </div>
+  <div class="data-block">
+    <strong>Rounds (clicks) CSV</strong>
+    <textarea id="roundsCsv"></textarea>
+  </div>
+  <div class="data-block">
+    <strong>Durations CSV</strong>
+    <textarea id="durationsCsv"></textarea>
+  </div>
+</div>
+
+<script>
+/*
+  Whack-a-Mole Experiment – Dynamic Difficulty (per-mole staircase)
+  Browser / JavaScript version approximating the given Pygame code.
+
+  Key features ported:
+  - 3 rounds (A,B,C) with same staircase rules.
+  - Score hidden during play.
+  - Single fake score (500–700) on transition and final screens.
+  - Confetti animation on transition & final screens.
+  - Per-mole staircase, reversals logged.
+  - Battery clicks every 10 s with ±1 s window adding bonus.
+  - 60 s per round.
+  - CSV-style logging at end of game.
+*/
+
+/* -------------------------
+   Config
+   ------------------------- */
+const MIN_DUR = 30;         // ms
+const MAX_DUR = 1500;       // ms
+let START_DUR = 700;        // ms
+const ROUND_DURATION_SEC = 60;
+const ROUND_DURATION_MS = ROUND_DURATION_SEC * 1000;
+const FPS = 120;
+const FRAME_DT = 1000 / FPS;
+
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+const screen_w = canvas.width;
+const screen_h = canvas.height;
+
+// Positions: left, center, right (same horizontal fractions as Python)
+const POSITIONS = [
+  {x: Math.floor(screen_w * (1/3)), y: Math.floor(screen_h / 2)},
+  {x: Math.floor(screen_w * (1/2)), y: Math.floor(screen_h / 2)},
+  {x: Math.floor(screen_w * (2/3)), y: Math.floor(screen_h / 2)},
+];
+const POS_NAMES = ["left_mole", "centre_mole", "right_mole"];
+
+// Battery position
+const batteryY = screen_h - 80;
+const batteryW = 120;
+const batteryH = 60;
+const batteryRect = {
+  x: Math.floor(screen_w/2 - batteryW/2),
+  y: Math.floor(batteryY - batteryH/2),
+  w: batteryW,
+  h: batteryH
+};
+
+/* -------------------------
+   Audio (simple tones)
+   ------------------------- */
+let audioCtx = null;
+function initAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}
+function playTone(frequency, duration = 0.2, type = "sine") {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.value = frequency;
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  gain.gain.setValueAtTime(0.4, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+  osc.start();
+  osc.stop(audioCtx.currentTime + duration);
+}
+
+// Map original sounds: BUZZ, DING, BUZZER
+function playBuzzSound() { playTone(200, 0.2, "sawtooth"); }
+function playDingSound() { playTone(880, 0.2, "sine"); }
+function playBuzzerSound() { playTone(100, 0.2, "square"); }
+
+/* -------------------------
+   Data logging
+   ------------------------- */
+
+function timestampISO() {
+  return new Date().toISOString();
+}
+
+const clickLogs = [];     // like rounds_file (per click)
+const durationLogs = [];  // like durations_file
+const summaryLogs = [];   // like summary_file
+
+// For naming only, we create a timestamp once
+const ts = (function() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return d.getFullYear().toString() +
+         pad(d.getMonth()+1) +
+         pad(d.getDate()) + "_" +
+         pad(d.getHours()) +
+         pad(d.getMinutes()) +
+         pad(d.getSeconds());
+})();
+
+/* -------------------------
+   Game State
+   ------------------------- */
+
+const game = {
+  state: "instructions",  // "instructions", "transition", "round", "final"
+  rounds: [
+    { name: "A", reward: 50,  bonus: 50,  upRule: 1, downRule: 3, upStep: 30, downStep: 10 },
+    { name: "B", reward: 100, bonus: 100, upRule: 1, downRule: 1, upStep: 10, downStep: 10 },
+    { name: "C", reward: 200, bonus: 200, upRule: 3, downRule: 1, upStep: 10, downStep: 30 },
+  ],
+  roundIndex: 0,
+  fakeScore: Math.floor(500 + Math.random() * 201), // 500-700
+  // Per-round mutable state:
+  roundStartTime: 0,
+  moleDur: START_DUR,
+  score: 0,
+  totalClicks: 0,
+  accuratePresses: 0,
+  lastBatteryPressTime: null,   // seconds since round start
+  flashUntil: 0,
+  trialNum: 0,
+  consecutiveHits: 0,
+  consecutiveMisses: 0,
+  lastPositions: [],
+  lastDir: null,
+  reversals: [],
+  // Mole/trial state
+  phase: "idle",            // "idle", "startTrial", "startMole", "moleActive", "interTrial"
+  trialHits: 0,
+  pendingBonus: 0,
+  currentMoleIndex: 0,
+  currentPosIndex: 0,
+  moleActive: false,
+  moleHit: false,
+  moleStartTime: 0,
+  moleEndTime: 0,
+  intervalEndTime: 0,
+  // Confetti
+  confettiPieces: [],
+  confettiStart: 0,
+  confettiLifetime: 1.2,
+  // Final storage
+  roundResults: [],   // like summary rows
+  // Final text
+  finalShown: false
+};
+
+/* -------------------------
+   Helpers
+   ------------------------- */
+
+function resetRoundState() {
+  const r = game.rounds[game.roundIndex];
+  game.moleDur = START_DUR;
+  game.score = 0;
+  game.totalClicks = 0;
+  game.accuratePresses = 0;
+  game.roundStartTime = performance.now();
+  game.lastBatteryPressTime = null;
+  game.flashUntil = 0;
+  game.trialNum = 0;
+  game.consecutiveHits = 0;
+  game.consecutiveMisses = 0;
+  game.lastPositions = [];
+  game.lastDir = null;
+  game.reversals = [];
+  game.phase = "startTrial";
+  game.trialHits = 0;
+  game.pendingBonus = 0;
+  game.currentMoleIndex = 0;
+  game.moleActive = false;
+  game.moleHit = false;
+}
+
+function currentRoundName() {
+  return game.rounds[game.roundIndex].name;
+}
+
+function handleBatteryClick(nowMs) {
+  const nowSec = (nowMs - game.roundStartTime) / 1000;
+  game.flashUntil = nowMs + 200;
+  const targetTime = (game.lastBatteryPressTime === null) ? 10 : (game.lastBatteryPressTime + 10);
+  if (Math.abs(nowSec - targetTime) <= 1) {
+    game.accuratePresses += 1;
+    game.pendingBonus += game.rounds[game.roundIndex].bonus;
+  }
+  game.lastBatteryPressTime = nowSec;
+}
+
+/* -------------------------
+   Confetti helpers
+   ------------------------- */
+
+function startConfetti(lifetime = 1.2) {
+  game.confettiPieces = [];
+  game.confettiLifetime = lifetime;
+  game.confettiStart = performance.now();
+}
+
+function updateAndDrawConfetti(nowMs) {
+  const elapsed = (nowMs - game.confettiStart) / 1000;
+  const pieces = game.confettiPieces;
+  // Spawn new
+  if (elapsed < game.confettiLifetime * 0.8) {
+    const spawnChance = Math.max(0.05, 1.0 - elapsed / (game.confettiLifetime * 0.8));
+    if (Math.random() < spawnChance) {
+      const count = 3 + Math.floor(Math.random() * 5);
+      for (let i = 0; i < count; i++) {
+        pieces.push({
+          x: Math.random() * screen_w,
+          y: -50 * Math.random(),
+          speed: 150 + Math.random() * 150,
+          size: 4 + Math.random() * 6,
+          color: `rgb(${50+Math.random()*205|0},${50+Math.random()*205|0},${50+Math.random()*205|0})`
+        });
+      }
+    }
+  }
+  const newPieces = [];
+  for (const p of pieces) {
+    p.y += p.speed * (FRAME_DT/1000);
+    if (p.y < screen_h - p.size) {
+      newPieces.push(p);
+    }
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, Math.min(p.y, screen_h - p.size), p.size, p.size);
+  }
+  game.confettiPieces = newPieces;
+}
+
+/* -------------------------
+   Drawing helpers
+   ------------------------- */
+
+function drawRoundedRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawCenteredText(lines, fontPx, yOffset = 0, color = "#000") {
+  if (typeof lines === "string") lines = [lines];
+  ctx.font = `${fontPx}px Arial`;
+  ctx.fillStyle = color;
+  const lineHeight = fontPx * 1.4;
+  const totalHeight = lines.length * lineHeight;
+  let y = screen_h / 2 - totalHeight / 2 + yOffset;
+  for (const ln of lines) {
+    const w = ctx.measureText(ln).width;
+    ctx.fillText(ln, (screen_w - w)/2, y);
+    y += lineHeight;
+  }
+}
+
+function drawBattery(nowMs) {
+  const flashing = nowMs < game.flashUntil;
+  ctx.save();
+  drawRoundedRect(batteryRect.x, batteryRect.y, batteryRect.w, batteryRect.h, 10);
+  ctx.fillStyle = flashing ? "#90ee90" : "#dddddd";
+  ctx.fill();
+  ctx.strokeStyle = "#000";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Battery symbol bars
+  const innerPadding = 10;
+  const barW = (batteryRect.w - innerPadding*2) / 3;
+  const barH = batteryRect.h - innerPadding*2;
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = flashing ? "#006400" : "#888888";
+    ctx.fillRect(
+      batteryRect.x + innerPadding + i*barW,
+      batteryRect.y + innerPadding,
+      barW - 4,
+      barH
+    );
+  }
+  // plus little nub
+  ctx.fillStyle = flashing ? "#006400" : "#888888";
+  ctx.fillRect(
+    batteryRect.x + batteryRect.w,
+    batteryRect.y + batteryRect.h/3,
+    10,
+    batteryRect.h/3
+  );
+
+  ctx.restore();
+}
+
+function drawMole(posIndex) {
+  const pos = POSITIONS[posIndex];
+  const r = 40;
+  ctx.save();
+  // hole
+  ctx.fillStyle = "#654321";
+  ctx.beginPath();
+  ctx.ellipse(pos.x, pos.y + r, r*1.3, r*0.5, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // mole body
+  ctx.fillStyle = "#8b4513";
+  ctx.beginPath();
+  ctx.arc(pos.x, pos.y, r, 0, Math.PI*2);
+  ctx.fill();
+
+  // eyes
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.arc(pos.x - 10, pos.y - 10, 6, 0, Math.PI*2);
+  ctx.arc(pos.x + 10, pos.y - 10, 6, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = "#000";
+  ctx.beginPath();
+  ctx.arc(pos.x - 10, pos.y - 10, 3, 0, Math.PI*2);
+  ctx.arc(pos.x + 10, pos.y - 10, 3, 0, Math.PI*2);
+  ctx.fill();
+  // nose
+  ctx.fillStyle = "#ff69b4";
+  ctx.beginPath();
+  ctx.arc(pos.x, pos.y+5, 5, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/* -------------------------
+   Main update/draw loop
+   ------------------------- */
+
+function updateRound(nowMs) {
+  const elapsed = nowMs - game.roundStartTime;
+  if (elapsed >= ROUND_DURATION_MS) {
+    // End round if not already ended
+    if (game.state === "round") {
+      finishCurrentRound();
+    }
+    return;
+  }
+
+  const r = game.rounds[game.roundIndex];
+
+  switch (game.phase) {
+    case "startTrial":
+      game.trialNum += 1;
+      game.trialHits = 0;
+      game.pendingBonus = 0;
+      game.currentMoleIndex = 0;
+      game.phase = "startMole";
+      break;
+
+    case "startMole":
+      // Choose mole position with no >2 repeats
+      let posIndex = Math.floor(Math.random() * 3);
+      const lp = game.lastPositions;
+      if (lp.length >= 2 && lp[lp.length-1] === lp[lp.length-2]) {
+        while (posIndex === lp[lp.length-1]) {
+          posIndex = Math.floor(Math.random() * 3);
+        }
+      }
+      lp.push(posIndex);
+      if (lp.length > 2) lp.shift();
+      game.currentPosIndex = posIndex;
+
+      game.moleActive = true;
+      game.moleHit = false;
+      game.moleStartTime = nowMs;
+      game.moleEndTime = nowMs + game.moleDur;
+      game.phase = "moleActive";
+      break;
+
+    case "moleActive":
+      if (!game.moleActive || nowMs >= game.moleEndTime) {
+        // End of mole => difficulty adjustment & duration logging
+        let direction = "";
+        let reversal = 0;
+
+        if (game.moleHit) {
+          game.trialHits += 1;
+          game.consecutiveHits += 1;
+          game.consecutiveMisses = 0;
+          if (game.consecutiveHits >= r.downRule) {
+            game.moleDur = Math.max(MIN_DUR, game.moleDur - r.downStep);
+            direction = "harder";
+            game.consecutiveHits = 0;
+          }
+        } else {
+          game.consecutiveMisses += 1;
+          game.consecutiveHits = 0;
+          if (game.consecutiveMisses >= r.upRule) {
+            game.moleDur = Math.min(MAX_DUR, game.moleDur + r.upStep);
+            direction = "easier";
+            game.consecutiveMisses = 0;
+          }
+        }
+
+        if (game.lastDir && direction && direction !== game.lastDir) {
+          reversal = 1;
+          game.reversals.push(game.moleDur);
+        }
+        if (direction) game.lastDir = direction;
+
+        durationLogs.push({
+          timestamp: timestampISO(),
+          round: r.name,
+          trial: game.trialNum,
+          mole_index: game.currentMoleIndex + 1,
+          mole_dur: game.moleDur,
+          direction: direction,
+          reversal: reversal
+        });
+
+        game.currentMoleIndex += 1;
+        if (game.currentMoleIndex < 3) {
+          game.phase = "startMole";
+        } else {
+          // All three moles done -> feedback & inter-trial interval
+          if (game.trialHits === 3) {
+            playDingSound();
+          } else if (game.trialHits === 0) {
+            playBuzzerSound();
+          }
+          game.score += (game.trialHits === 3 ? r.reward : -Math.floor(r.reward/2)) + game.pendingBonus;
+          game.intervalEndTime = nowMs + 400;
+          game.phase = "interTrial";
+        }
+      }
+      break;
+
+    case "interTrial":
+      if (nowMs >= game.intervalEndTime) {
+        game.phase = "startTrial";
+      }
+      break;
+  }
+}
+
+function drawRound(nowMs) {
+  ctx.clearRect(0, 0, screen_w, screen_h);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, screen_w, screen_h);
+
+  // Border like inter-trial in Python
+  ctx.strokeStyle = "#888888";
+  ctx.lineWidth = 10;
+  ctx.strokeRect(0, 0, screen_w, screen_h);
+
+  // Mole if active
+  if (game.phase === "moleActive" && game.moleActive) {
+    drawMole(game.currentPosIndex);
+  }
+
+  // Battery
+  drawBattery(nowMs);
+
+  // (Score is hidden intentionally.)
+  // Optionally show remaining time in corner for debugging:
+  // const rem = Math.max(0, ROUND_DURATION_MS - (nowMs - game.roundStartTime))/1000;
+  // ctx.fillStyle = "#000";
+  // ctx.font = "16px Arial";
+  // ctx.fillText("Time left: " + rem.toFixed(1) + " s", 10, 20);
+}
+
+/* -------------------------
+   Screen: Instructions
+   ------------------------- */
+
+function drawInstructions() {
+  ctx.clearRect(0, 0, screen_w, screen_h);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, screen_w, screen_h);
+
+  const lines = [
+    "Welcome to Whack-a-Mole.",
+    "Please tap the mole as soon as you see it.",
+    "If you tap three moles in a row, you win points.",
+    "If you miss a mole, you lose points.",
+    "As you're playing, tap the battery every ten seconds to re-charge your energy and win more points.",
+    "For example, tap the battery 10 seconds after clicking start, then 10 seconds after that, and so on.",
+    `Click to start Round ${currentRoundName()}.`
+  ];
+  drawCenteredText(lines, 22, -40, "#000");
+
+  // Simple mole icon
+  drawMole(1);
+  // Battery below text
+  drawBattery(performance.now());
+
+  // Start button
+  const bw = 180, bh = 50;
+  const bx = (screen_w - bw)/2;
+  const by = screen_h - 120;
+  ctx.fillStyle = "#add8e6";
+  drawRoundedRect(bx, by, bw, bh, 10);
+  ctx.fill();
+  ctx.strokeStyle = "#000";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = "#000";
+  ctx.font = "24px Arial";
+  const label = "START";
+  const tw = ctx.measureText(label).width;
+  ctx.fillText(label, bx + (bw - tw)/2, by + bh/2 + 8);
+
+  // Store clickable button region
+  game._buttonRect = {x: bx, y: by, w: bw, h: bh};
+}
+
+/* -------------------------
+   Screen: Transition
+   ------------------------- */
+
+function drawTransition() {
+  const prevRoundName = game.rounds[game.roundIndex - 1].name;
+  const nextRoundName = game.rounds[game.roundIndex].name;
+  ctx.clearRect(0, 0, screen_w, screen_h);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, screen_w, screen_h);
+
+  const lines = [
+    `You got ${game.fakeScore} points in Round ${prevRoundName}.`,
+    `Press start to continue to Round ${nextRoundName}.`
+  ];
+  drawCenteredText(lines, 24, -40, "#000");
+
+  // Start button
+  const bw = 180, bh = 50;
+  const bx = (screen_w - bw)/2;
+  const by = screen_h - 120;
+  ctx.fillStyle = "#add8e6";
+  drawRoundedRect(bx, by, bw, bh, 10);
+  ctx.fill();
+  ctx.strokeStyle = "#000";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = "#000";
+  ctx.font = "24px Arial";
+  const label = "START";
+  const tw = ctx.measureText(label).width;
+  ctx.fillText(label, bx + (bw - tw)/2, by + bh/2 + 8);
+
+  game._buttonRect = {x: bx, y: by, w: bw, h: bh};
+
+  // Confetti overlay
+  updateAndDrawConfetti(performance.now());
+}
+
+/* -------------------------
+   Screen: Final
+   ------------------------- */
+
+function drawFinal() {
+  ctx.clearRect(0, 0, screen_w, screen_h);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, screen_w, screen_h);
+
+  const lastRoundName = game.rounds[game.rounds.length - 1].name;
+  const lines = [
+    "Game over.",
+    `You got ${game.fakeScore} points in Round ${lastRoundName}.`,
+    "Thank you for playing!",
+    "You can now copy the data below (in the page) for analysis."
+  ];
+  drawCenteredText(lines, 26, -40, "#000");
+
+  updateAndDrawConfetti(performance.now());
+}
+
+/* -------------------------
+   Round finishing & CSV
+   ------------------------- */
+
+function finishCurrentRound() {
+  const r = game.rounds[game.roundIndex];
+  const clicksPerMin = game.totalClicks / (ROUND_DURATION_SEC / 60);
+  const avgReversals = (game.reversals.length > 0)
+    ? (game.reversals.reduce((a,b)=>a+b,0) / game.reversals.length)
+    : 0;
+
+  summaryLogs.push({
+    Round: r.name,
+    "Clicks/Min": clicksPerMin.toFixed(2),
+    "Points/Min": game.score,
+    "Up Rule": r.upRule,
+    "Down Rule": r.downRule,
+    "Up Step Size": r.upStep,
+    "Down Step Size": r.downStep,
+    "Average Reversals": avgReversals.toFixed(2),
+    "Accurate Time Presses": game.accuratePresses
+  });
+
+  game.roundIndex += 1;
+  if (game.roundIndex < game.rounds.length) {
+    // Transition screen for next round
+    game.state = "transition";
+    startConfetti(1.2);
+  } else {
+    // Final screen & data display
+    game.state = "final";
+    startConfetti(4.0);
+    if (!game.finalShown) {
+      game.finalShown = true;
+      buildCsvOutputs();
+    }
+  }
+}
+
+/* -------------------------
+   CSV building
+   ------------------------- */
+
+function toCsv(fields, rows) {
+  const escape = (v) => {
+    const s = String(v);
+    if (s.includes(",") || s.includes("\"") || s.includes("\n")) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const lines = [];
+  lines.push(fields.join(","));
+  for (const row of rows) {
+    lines.push(fields.map(f => escape(row[f] ?? "")).join(","));
+  }
+  return lines.join("\n");
+}
+
+function buildCsvOutputs() {
+  const summaryFields = ["Round","Clicks/Min","Points/Min","Up Rule","Down Rule","Up Step Size","Down Step Size","Average Reversals","Accurate Time Presses"];
+  const summaryCsv = toCsv(summaryFields, summaryLogs);
+
+  const roundsFields = ["timestamp","round","trial","x","y","target"];
+  const roundsCsv = toCsv(roundsFields, clickLogs);
+
+  const durationsFields = ["timestamp","round","trial","mole_index","mole_dur","direction","reversal"];
+  const durationsCsv = toCsv(durationsFields, durationLogs);
+
+  document.getElementById("dataPanel").style.display = "block";
+  document.getElementById("summaryCsv").value   = `summary_${ts}.csv\n${summaryCsv}`;
+  document.getElementById("roundsCsv").value    = `rounds_${ts}.csv\n${roundsCsv}`;
+  document.getElementById("durationsCsv").value = `durations_${ts}.csv\n${durationsCsv}`;
+}
+
+/* -------------------------
+   Input handling
+   ------------------------- */
+
+function canvasPos(evt) {
+  const rect = canvas.getBoundingClientRect();
+  const clientX = (evt.touches && evt.touches.length)
+    ? evt.touches[0].clientX
+    : evt.clientX;
+  const clientY = (evt.touches && evt.touches.length)
+    ? evt.touches[0].clientY
+    : evt.clientY;
+  const x = (clientX - rect.left) * (canvas.width / rect.width);
+  const y = (clientY - rect.top) * (canvas.height / rect.height);
+  return {x,y};
+}
+
+function handleClick(evt) {
+  evt.preventDefault();
+  const pos = canvasPos(evt);
+  const nowMs = performance.now();
+
+  // Ensure audio context is started
+  initAudio();
+
+  if (game.state === "instructions" || game.state === "transition") {
+    // Check button
+    const br = game._buttonRect;
+    if (br && pos.x >= br.x && pos.x <= br.x+br.w &&
+             pos.y >= br.y && pos.y <= br.y+br.h) {
+      // Start round
+      game.state = "round";
+      resetRoundState();
+    }
+    return;
+  }
+
+  if (game.state === "round") {
+    game.totalClicks += 1;
+
+    let target = "none";
+
+    // Battery
+    if (pos.x >= batteryRect.x && pos.x <= batteryRect.x + batteryRect.w &&
+        pos.y >= batteryRect.y && pos.y <= batteryRect.y + batteryRect.h) {
+      target = "battery";
+      handleBatteryClick(nowMs);
+    }
+
+    // Mole (if active)
+    if (game.phase === "moleActive" && game.moleActive) {
+      const molePos = POSITIONS[game.currentPosIndex];
+      const r = 40;
+      const dx = pos.x - molePos.x;
+      const dy = pos.y - molePos.y;
+      if (dx*dx + dy*dy <= r*r) {
+        target = POS_NAMES[game.currentPosIndex];
+        game.moleHit = true;
+        game.moleActive = false;
+        playBuzzSound();
+      }
+    }
+
+    // Log click
+    clickLogs.push({
+      timestamp: timestampISO(),
+      round: currentRoundName(),
+      trial: game.trialNum,
+      x: pos.x.toFixed(1),
+      y: pos.y.toFixed(1),
+      target: target
+    });
+    return;
+  }
+
+  if (game.state === "final") {
+    // Nothing interactive for now.
+    return;
+  }
+}
+
+canvas.addEventListener("click", handleClick);
+canvas.addEventListener("touchstart", handleClick, {passive:false});
+
+/* -------------------------
+   Main loop
+   ------------------------- */
+
+function loop() {
+  const nowMs = performance.now();
+
+  if (game.state === "instructions") {
+    drawInstructions();
+  } else if (game.state === "transition") {
+    drawTransition();
+  } else if (game.state === "round") {
+    updateRound(nowMs);
+    drawRound(nowMs);
+  } else if (game.state === "final") {
+    drawFinal();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+// Start
+loop();
+
+</script>
+</body>
+</html>
